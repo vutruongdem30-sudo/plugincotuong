@@ -1,137 +1,135 @@
 const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
 const cors = require('cors');
 const path = require('path');
 
 const app = express();
-const PORT = process.env.PORT || 3000;
-
 app.use(cors());
-app.use(express.json({ limit: '2mb' }));
+
+const server = http.createServer(app);
+const io = new Server(server, {
+    cors: {
+        origin: "*",
+        methods: ["GET", "POST"]
+    }
+});
+
 app.use(express.static(path.join(__dirname, 'public')));
 
-app.get('/health', (req, res) => {
-  res.status(200).json({ status: 'ok', time: new Date().toISOString() });
-});
+// Route kiểm tra trạng thái server (hữu ích khi deploy trên Render)
+app.get('/ping', (req, res) => res.send('OK'));
 
-function splitTextIntoChunks(text, maxLen = 180) {
-  const cleaned = text.replace(/\s+/g, ' ').trim();
-  if (!cleaned) return [];
+// Lưu danh sách tối đa 2 kỳ thủ được phép dùng mic trong mỗi phòng
+// Cấu trúc: Map<roomId, Set<socketId>>
+const roomPlayers = new Map();
 
-  const sentences = cleaned.match(/[^.!?;:\n]+[.!?;:\n]*/g) || [cleaned];
-  const chunks = [];
-  let current = '';
-
-  for (const sentence of sentences) {
-    const s = sentence.trim();
-    if (!s) continue;
-
-    if ((current + ' ' + s).trim().length <= maxLen) {
-      current = (current + ' ' + s).trim();
-    } else {
-      if (current) chunks.push(current);
-      if (s.length <= maxLen) {
-        current = s;
-      } else {
-        const words = s.split(' ');
-        let temp = '';
-        for (const w of words) {
-          if ((temp + ' ' + w).trim().length <= maxLen) {
-            temp = (temp + ' ' + w).trim();
-          } else {
-            if (temp) chunks.push(temp);
-            temp = w;
-          }
-        }
-        current = temp;
-      }
-    }
-  }
-  if (current) chunks.push(current);
-  return chunks;
+function isAuthorizedPlayer(socket, roomId) {
+    if (!roomId || socket.data.roomId !== roomId) return false;
+    const players = roomPlayers.get(roomId);
+    return !!(players && players.has(socket.id));
 }
 
-app.post('/api/prepare', (req, res) => {
-  const { text } = req.body || {};
-  if (!text || typeof text !== 'string') {
-    return res.status(400).json({ error: 'Vui lòng cung cấp nội dung text.' });
-  }
+function leaveCurrentRoom(socket) {
+    const oldRoomId = socket.data.roomId;
+    if (!oldRoomId) return;
 
-  const chunks = splitTextIntoChunks(text, 180);
-  const host = req.get('host');
-  const protocol = req.headers['x-forwarded-proto'] || req.protocol;
-  const baseUrl = `${protocol}://${host}`;
-
-  const audioUrls = chunks.map(
-    (chunk) => `${baseUrl}/api/tts?q=${encodeURIComponent(chunk)}`
-  );
-
-  res.json({
-    totalChunks: chunks.length,
-    chunks,
-    audioUrls
-  });
-});
-
-app.get('/api/tts', async (req, res) => {
-  const text = (req.query.q || '').toString().trim();
-  if (!text) {
-    return res.status(400).send('Thiếu tham số q');
-  }
-
-  const truncated = text.slice(0, 200);
-  const ttsUrl = `https://translate.google.com/translate_tts?ie=UTF-8&tl=vi&client=tw-ob&q=${encodeURIComponent(truncated)}`;
-
-  try {
-    const response = await fetch(ttsUrl, {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-      }
-    });
-
-    if (!response.ok) {
-      return res.status(502).send('Không thể lấy âm thanh từ nguồn TTS');
+    socket.leave(oldRoomId);
+    const players = roomPlayers.get(oldRoomId);
+    if (players) {
+        players.delete(socket.id);
+        if (players.size === 0) {
+            roomPlayers.delete(oldRoomId);
+        }
     }
 
-    const arrayBuffer = await response.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
+    socket.to(oldRoomId).emit('opponent-left');
+    socket.data.roomId = null;
+    socket.data.role = null;
+    console.log(`Socket ${socket.id} đã rời phòng thoại: ${oldRoomId}`);
+}
 
-    res.set({
-      'Content-Type': 'audio/mpeg',
-      'Cache-Control': 'public, max-age=86400'
+io.on('connection', (socket) => {
+    console.log('Kết nối mới:', socket.id);
+
+    socket.on('join-room', (payload) => {
+        const rawRoomId = typeof payload === 'string' ? payload : payload?.roomId;
+        const role = typeof payload === 'object' ? String(payload?.role || '').toLowerCase().trim() : '';
+
+        if (!rawRoomId) return;
+        const cleanRoomId = String(rawRoomId).trim();
+        if (!cleanRoomId) return;
+
+        // Khán giả / người ngoài tuyệt đối không được tham gia phòng thoại
+        if (role !== 'player' && role !== 'red' && role !== 'black' && role !== 'white') {
+            socket.emit('voice-forbidden', { message: 'Chỉ 2 người đấu cờ mới được dùng mic.' });
+            return;
+        }
+
+        // Nếu đang ở phòng cũ khác phòng mới thì rời phòng cũ trước
+        if (socket.data.roomId && socket.data.roomId !== cleanRoomId) {
+            leaveCurrentRoom(socket);
+        }
+
+        // Nếu đã ở đúng phòng này rồi thì bỏ qua để tránh đếm trùng
+        if (socket.data.roomId === cleanRoomId && isAuthorizedPlayer(socket, cleanRoomId)) {
+            return;
+        }
+
+        let players = roomPlayers.get(cleanRoomId);
+        if (!players) {
+            players = new Set();
+            roomPlayers.set(cleanRoomId, players);
+        }
+
+        // Chỉ cho phép đúng 2 người chơi trong phòng thoại
+        if (players.size >= 2) {
+            socket.emit('room-full', { message: 'Chỉ 2 người đấu cờ mới được sử dụng mic.' });
+            return;
+        }
+
+        players.add(socket.id);
+        socket.join(cleanRoomId);
+        socket.data.roomId = cleanRoomId;
+        socket.data.role = role;
+
+        console.log(`Kỳ thủ ${socket.id} (${role}) đã vào phòng thoại: ${cleanRoomId} (${players.size}/2)`);
+
+        if (players.size === 1) {
+            socket.emit('waiting-opponent');
+        } else if (players.size === 2) {
+            socket.emit('ready-to-call');
+            socket.to(cleanRoomId).emit('opponent-joined');
+        }
     });
-    res.send(buffer);
-  } catch (err) {
-    console.error('Lỗi TTS:', err.message);
-    res.status(500).send('Lỗi máy chủ TTS');
-  }
+
+    socket.on('leave-room', () => {
+        leaveCurrentRoom(socket);
+    });
+
+    // Chặn toàn bộ tín hiệu WebRTC nếu người gửi không nằm trong danh sách 2 kỳ thủ của phòng
+    socket.on('webrtc-offer', ({ roomId, offer }) => {
+        if (!isAuthorizedPlayer(socket, roomId) || !offer) return;
+        socket.to(roomId).emit('webrtc-offer', { offer });
+    });
+
+    socket.on('webrtc-answer', ({ roomId, answer }) => {
+        if (!isAuthorizedPlayer(socket, roomId) || !answer) return;
+        socket.to(roomId).emit('webrtc-answer', { answer });
+    });
+
+    socket.on('webrtc-ice-candidate', ({ roomId, candidate }) => {
+        if (!isAuthorizedPlayer(socket, roomId) || !candidate) return;
+        socket.to(roomId).emit('webrtc-ice-candidate', { candidate });
+    });
+
+    socket.on('disconnect', () => {
+        leaveCurrentRoom(socket);
+        console.log('Ngắt kết nối:', socket.id);
+    });
 });
 
-app.get('/', (req, res) => {
-  res.send(`
-    <!DOCTYPE html>
-    <html lang="vi">
-    <head>
-      <meta charset="UTF-8">
-      <meta name="viewport" content="width=device-width, initial-scale=1.0">
-      <title>Demo Plugin Đọc Thông Báo Cờ Tướng</title>
-    </head>
-    <body style="font-family: sans-serif; max-width: 720px; margin: 40px auto; padding: 0 16px;">
-      <h2>Demo showToast Cờ Tướng Online</h2>
-      <button onclick="showToast('Chưa tới lượt đi của bạn')">Test lượt đi</button>
-      <button onclick="showToast('Chiếu tướng!')">Test chiếu tướng</button>
-      <button onclick="showToast('Sai luật chiếu 3 lần liên tiếp !')">Test luật 3 lần</button>
-      <div id="toast" style="margin-top:20px;font-weight:bold;"></div>
-      <script>
-        window.showToast = function (msg) {
-          document.getElementById('toast').textContent = msg;
-        };
-      </script>
-      <script src="/plugin.js"></script>
-    </body>
-    </html>
-  `);
-});
-
-app.listen(PORT, () => {
-  console.log(`Server đang chạy tại cổng ${PORT}`);
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => {
+    console.log(`WebRTC Voice Server v6.1 đang chạy tại: http://localhost:${PORT}`);
 });
